@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quantum-corpus"
-version = "0.4.0"
+version = "0.4.1"
 description = "Local corpus pipeline for quantum research: ingest, redact, split, freeze, validate, retrieve."
 readme = "README.md"
 license = "AGPL-3.0-only"
