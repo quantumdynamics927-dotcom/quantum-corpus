@@ -1,0 +1,11 @@
+include pyproject.toml
+include README.md
+include MANIFEST.in
+include LICENSE
+include LICENSING.md
+graft quantum_corpus
+prune tests
+global-exclude *.db
+global-exclude *.pyc
+global-exclude *.pyo
+global-exclude __pycache__

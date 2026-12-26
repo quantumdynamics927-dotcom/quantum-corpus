@@ -1,0 +1,85 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quantum-corpus"
+version = "0.4.0"
+description = "Local corpus pipeline for quantum research: ingest, redact, split, freeze, validate, retrieve."
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    {name = "Quantum Corpus Contributors", email = "contact@quantumsecuregateway.com"},
+]
+maintainers = [
+    {name = "Quantum Corpus Contributors", email = "contact@quantumsecuregateway.com"},
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+keywords = ["quantum", "rag", "bm25", "retrieval", "corpus", "freeze", "redaction"]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+]
+advanced = [
+    "numpy>=1.26",
+    "sentence-transformers>=2.2",
+    "pymupdf>=1.24",
+]
+
+[project.scripts]
+quantum-corpus-freeze = "quantum_corpus.freeze:main"
+quantum-corpus-validate = "quantum_corpus.freeze:validate_main"
+
+[project.urls]
+Homepage = "https://github.com/quantumdynamics927-dotcom/quantum-corpus"
+Repository = "https://github.com/quantumdynamics927-dotcom/quantum-corpus"
+Issues = "https://github.com/quantumdynamics927-dotcom/quantum-corpus/issues"
+
+[tool.setuptools]
+packages = ["quantum_corpus", "quantum_corpus.eval"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+quantum_corpus = ["py.typed", "data/*.json"]
+"quantum_corpus.eval" = ["py.typed"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F"]
+ignore = ["E501", "E701", "E702", "E402"]
+
+[tool.coverage.run]
+source = ["quantum_corpus"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+]
