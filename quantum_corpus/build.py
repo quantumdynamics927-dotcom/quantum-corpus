@@ -1,14 +1,23 @@
 """
 quantum_corpus.build
 =====================
-End-to-end orchestrator: ingest all configured sources -> redact -> write to a
-SEPARATE quantum_corpus.db -> split-by-document -> count tokens with the
-project tokenizer -> build a BM25 RAG index -> run smoke queries -> print an
-honest report.
+End-to-end orchestrator: ingest configured source directories -> redact ->
+write to a separate ``quantum_corpus.db`` -> split-by-document -> count tokens
+-> build a BM25 RAG index -> run smoke queries -> print an honest report.
 
-Nothing here touches training.db or the public Hugging Face Space. The DB path
+Nothing here touches a training DB or any external service. The DB path
 defaults to ``quantum_corpus.db`` beside this module (override with
 ``QUANTUM_CORPUS_DB`` or ``--db``).
+
+Source directories are generic and optional:
+
+* ``QC_DOCS_DIR`` (default ``<repo>/corpus_docs``): a tree of text documents;
+* ``QC_JOBS_DIR`` (default ``<repo>/corpus_jobs``): workload zips, loose
+  ``job-*-info.json`` files, CSV summaries and an optional
+  ``experiment_manifest.json``;
+* ``QC_PDF_DIR`` (optional): a curated PDF directory.
+
+Missing directories contribute nothing and never abort the build.
 
 CLI::
 
@@ -17,12 +26,6 @@ CLI::
     python -m quantum_corpus.build --report    # just print stats from existing db
     python -m quantum_corpus.build --query "what does the OTOC circuit measure?"
     python -m quantum_corpus.build --smoke-tests  # run all sub-module self-tests
-
-Source paths are resolved inside this checkout by default (see the
-`_EXTERNAL` / `DESCARGAS` block below) and are overridable via env vars
-(QC_GRE, QC_QPYTH, QC_QAP, QC_VAULT, QC_DESCARGAS). Each
-source is wrapped so one failure never aborts the build
-(per [[verify-beyond-selftests]] adversarial posture).
 """
 
 from __future__ import annotations
@@ -40,90 +43,73 @@ from quantum_corpus import schema, extract, split, tokenize_count, rag
 
 
 # ── default source config ────────────────────────────────────────────────────
-# Every default here is anchored to THIS file, never to the process CWD, and
-# never to a path outside the checkout. Sibling project checkouts are optional:
-# place them under <repo>/external/<name> or set the matching QC_* env var.
-# A missing directory contributes nothing  -  _collect_sources() records it as
-# "_missing" and the build continues.
-
-_EXTERNAL = os.path.join(_REPO_ROOT, "external")
-_QAP_DEFAULT = os.path.join(_EXTERNAL, "Quantum Assurance Pyramid")
-
+# Generic, optional directories. Override with QC_DOCS_DIR / QC_JOBS_DIR /
+# QC_PDF_DIR. No default points outside the checkout.
 
 def _env(name: str, default: str) -> str:
     return os.environ.get(name, default)
 
 
-REPO_SOURCES = [
-    # (env, path, project, license, sensitivity, provenance)
-    ("QC_GRE", _env("QC_GRE", os.path.join(_EXTERNAL, "Geometric Resonance Engine")),
-     "GRE", "MIT", "public", "https://github.com/quantumdynamics927-dotcom/Geometric-Resonance-Engine"),
-    ("QC_QPYTH", _env("QC_QPYTH", os.path.join(_EXTERNAL, "QPyth")),
-     "QPyth", "proprietary", "internal", "https://github.com/quantumdynamics927-dotcom/QPyth"),
-    ("QC_QAP", _env("QC_QAP", _QAP_DEFAULT),
-     "QAP", "proprietary", "internal", "https://github.com/quantumdynamics927-dotcom/quantum_secure_gateway-"),
-    ("QC_VAULT", _env("QC_VAULT", os.path.join(_EXTERNAL, "Quantum_Vault")),
-     "Quantum_Vault", "GPLv3", "sensitive", "https://github.com/quantumdynamics927-dotcom/Quantum_Vault"),
-]
-
-# hardware job exports (workload zips, loose job JSON, CSV summaries) default to the
-# in-repo quantum_jobs/ directory that already holds quantum_jobs.db. Point
-# QC_DESCARGAS at a real export directory to ingest from elsewhere.
-DESCARGAS = _env("QC_DESCARGAS", os.path.join(_REPO_ROOT, "quantum_jobs"))
-QAP_JOBS = os.path.join(_env("QC_QAP", _QAP_DEFAULT), "data", "quantum_jobs")
+DOCS_DIR = _env("QC_DOCS_DIR", os.path.join(_REPO_ROOT, "corpus_docs"))
+JOBS_DIR = _env("QC_JOBS_DIR", os.path.join(_REPO_ROOT, "corpus_jobs"))
+PDF_DIR = _env("QC_PDF_DIR", "")
 
 
 def _collect_sources():
     """Return a list of (label, callable->(records,counts)). Order = ingest order."""
     tasks = []
 
-    for env, path, project, lic, sens, prov in REPO_SOURCES:
-        if not os.path.isdir(path):
-            tasks.append((f"repo:{project}", lambda p=path, pr=project, lic=lic, s=sens, u=prov:
-                          ([], {"_missing": 1})))
-            continue
-        tasks.append((f"repo:{project}",
-                      lambda p=path, pr=project, lic=lic, s=sens, u=prov:
-                      extract.extract_repo(p, pr, lic, s, u)))
+    if os.path.isdir(DOCS_DIR):
+        tasks.append((
+            "docs",
+            lambda: extract.extract_repo(
+                DOCS_DIR, "docs", "unknown", "internal", ""
+            ),
+        ))
+    else:
+        tasks.append(("docs", lambda: ([], {"_missing": 1})))
 
-    # QAP embedded quantum_jobs (loose job files)
-    if os.path.isdir(QAP_JOBS):
-        tasks.append(("job_exports:QAP/data/quantum_jobs",
-                      lambda: extract.extract_jobs_dir(QAP_JOBS, "quantum-jobs", QAP_JOBS)))
-
-    # hardware job export directory (QC_DESCARGAS)  -  workload zips + loose job files
-    if os.path.isdir(DESCARGAS):
-        zips = sorted(_glob.glob(os.path.join(DESCARGAS, "workloads*.zip")))
-        for z in zips:
-            tasks.append((f"job_exports:{os.path.basename(z)}",
-                          lambda z=z: extract.extract_jobs_zip(z, "quantum-jobs", z)))
-        # loose job files, if any
-        loose = _glob.glob(os.path.join(DESCARGAS, "job-*-info.json"))
+    if os.path.isdir(JOBS_DIR):
+        zips = sorted(_glob.glob(os.path.join(JOBS_DIR, "workloads*.zip")))
+        for archive in zips:
+            tasks.append((
+                f"job_exports:{os.path.basename(archive)}",
+                lambda archive=archive: extract.extract_jobs_zip(
+                    archive, "jobs", archive
+                ),
+            ))
+        loose = _glob.glob(os.path.join(JOBS_DIR, "job-*-info.json"))
         if loose:
-            tasks.append(("job_exports:Descargas-loose",
-                          lambda: extract.extract_jobs_dir(DESCARGAS, "quantum-jobs", DESCARGAS)))
+            tasks.append((
+                "job_exports:loose",
+                lambda: extract.extract_jobs_dir(JOBS_DIR, "jobs", JOBS_DIR),
+            ))
+        manifest_path = os.path.join(JOBS_DIR, "experiment_manifest.json")
+        if os.path.isfile(manifest_path):
+            tasks.append((
+                "manifest:experiment",
+                lambda: extract.extract_manifest(
+                    manifest_path, "experiments", manifest_path
+                ),
+            ))
+        for csv_path in sorted(
+            _glob.glob(os.path.join(JOBS_DIR, "workload*.csv"))
+        ):
+            tasks.append((
+                f"workload_csv:{os.path.basename(csv_path)}",
+                lambda csv_path=csv_path: extract.extract_workload_csv(
+                    csv_path, "jobs", csv_path
+                ),
+            ))
 
-        # wormhole manifest
-        mpath = os.path.join(DESCARGAS, "wormhole_experiment_manifest.json")
-        if os.path.isfile(mpath):
-            tasks.append(("manifest:wormhole",
-                          lambda: extract.extract_manifest(mpath, "wormhole-suite", mpath)))
-
-        # workload CSV summaries
-        for c in sorted(_glob.glob(os.path.join(DESCARGAS, "all_time-workloads*.csv"))):
-            tasks.append((f"workload_csv:{os.path.basename(c)}",
-                          lambda c=c: extract.extract_workload_csv(c, "quantum-jobs", c)))
-
-        # NOTE: PDFs in the export directory are NOT auto-globbed. That folder is a
-        # Downloads grab-bag that may contain credentials, CVs, NDAs, invoices and
-        # bank/tax docs. Per the user's own constraint (no raw credentials / private
-        # PII in the corpus) we only ingest PDFs from an explicitly-curated
-        # directory set via QC_PDF_DIR.
-        pdf_dir = _env("QC_PDF_DIR", "")
-        if pdf_dir and os.path.isdir(pdf_dir):
-            for p in sorted(_glob.glob(os.path.join(pdf_dir, "*.pdf"))):
-                tasks.append((f"pdf:{os.path.basename(p)}",
-                              lambda p=p: extract.extract_pdf(p, "research-papers", p)))
+    if PDF_DIR and os.path.isdir(PDF_DIR):
+        for pdf_path in sorted(_glob.glob(os.path.join(PDF_DIR, "*.pdf"))):
+            tasks.append((
+                f"pdf:{os.path.basename(pdf_path)}",
+                lambda pdf_path=pdf_path: extract.extract_pdf(
+                    pdf_path, "research-papers", pdf_path
+                ),
+            ))
 
     return tasks
 
@@ -170,9 +156,9 @@ def run_build(db_path: str, reset: bool = True, verbose: bool = True) -> dict:
     idx = rag.RAGIndex.build(rows)
     smoke = {
         "otoc": idx.query("what does the OTOC circuit measure?", k=3),
-        "hw_alpha": idx.query("hw_alpha backend job sampler", k=3),
-        "sierpinski": idx.query("sierpinski golden coin quantum walk", k=3),
-        "core13": idx.query("Core-13 coordination lattice agents", k=3),
+        "backend": idx.query("backend job sampler", k=3),
+        "retrieval": idx.query("scientific tokenizer retrieval", k=3),
+        "evaluation": idx.query("retrieval evaluation metrics", k=3),
     }
     # trim snippets for the report
     smoke = {q: [{**h, "snippet": h["snippet"][:80]} for h in hits]

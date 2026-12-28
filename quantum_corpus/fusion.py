@@ -210,8 +210,8 @@ if __name__ == "__main__":
          "doc_id": "job:d5a6", "sensitivity": "internal",
          "text": "Quantum job d5a6 on backend hw_alpha, status Completed, "
                  "program sampler, 8192 samples."},
-        {"id": 3, "project": "GRE", "source_type": "repo",
-         "doc_id": "GRE:readme", "sensitivity": "public",
+        {"id": 3, "project": "example-docs", "source_type": "repo",
+         "doc_id": "docs/readme", "sensitivity": "public",
          "text": "Sierpinski triangle quantum walk with golden silver bronze "
                  "coin angles."},
         {"id": 4, "project": "vault", "source_type": "repo",

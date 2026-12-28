@@ -179,8 +179,8 @@ if __name__ == "__main__":
         {"id": 2, "project": "quantum-jobs", "source_type": "job",
          "doc_id": "job:d5a6", "text": "Quantum job d5a6 on backend hw_alpha, "
                                        "status Completed, program sampler, 8192 samples."},
-        {"id": 3, "project": "GRE", "source_type": "repo",
-         "doc_id": "GRE:readme", "text": "Sierpinski triangle quantum walk with "
+        {"id": 3, "project": "example-docs", "source_type": "repo",
+         "doc_id": "docs/readme", "text": "Sierpinski triangle quantum walk with "
                                          "golden silver bronze coin angles."},
         {"id": 4, "project": "x", "source_type": "repo", "doc_id": "x:4", "text": ""},
     ]
@@ -188,7 +188,7 @@ if __name__ == "__main__":
     _ok(len(idx) == 3, f"indexed {len(idx)} docs (empty-text record skipped)")
     _ok(idx.available, "index available after build")
 
-    # Synonym-style query: "coin types" should rank the GRE record (which says
+    # Synonym-style query: "coin types" should rank the example record (which says
     # "golden silver bronze coin angles") above the OTOC record. Pure BM25 would
     # also hit "coin" here, so this is a contract/shape check, not a BM25-beats
     # claim; the fusion self-test compares recall against BM25 directly.

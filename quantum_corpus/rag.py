@@ -28,14 +28,64 @@ import re
 from collections import Counter, defaultdict
 from typing import Dict, List, Sequence
 
-_WORD = re.compile(r"[a-z0-9_]+")
+from quantum_corpus.schema import validate_execution_regime
+
+# Scientific tokenizer. The old ``[a-z0-9_]+`` pattern split ions, basis sets,
+# scientific notation and active-space labels at punctuation, so ``HeH+``,
+# ``STO-3G``, ``6-31G*``, ``L_norm``, ``T_5%``, ``1e-7`` and ``(2e,2o)`` all
+# lost the exact token that makes a query specific. The alternatives below are
+# ordered so the most specific scientific forms win; the final branch keeps
+# ordinary words/identifiers working exactly as before.
+_SCIENTIFIC_TOKEN = re.compile(
+    r"\(\d+[a-z],\d+[a-z]\)"                       # active spaces: (2e,2o)
+    r"|\d+(?:\.\d+)?e[+-]?\d+"                     # 1e-7, 2.5E+3 (lowercased)
+    r"|[a-z0-9]+(?:[-_+%*/][a-z0-9]+)+[%+*]?"     # STO-3G, 6-31G*, cc-pVDZ,
+                                                  # L_norm, T_5%, 1e-7
+    r"|[a-z]{1,4}\+"                              # HeH+, H+
+    r"|[a-z]{1,3}\d+[a-z]?"                       # H2, H2O, CO2
+    r"|[a-z0-9]+"                                 # ordinary words / identifiers
+)
+_PLAIN_WORD = re.compile(r"[a-z0-9_]+")
 _STOP = set("the a an of to in on for and or is are was with what does how which "
             "this that these those it its from by as at be can you your our their "
             "we i you".split())
 
 
+def tokenize(text: str, scientific: bool = True) -> List[str]:
+    """Tokenize text for BM25, preserving scientific notation when requested.
+
+    Args:
+        text: Input text (queries and documents use the same tokenizer).
+        scientific: ``True`` (default) keeps ions, basis sets, scientific
+            notation, active spaces and underscore/percent identifiers intact.
+            ``False`` reproduces the legacy plain tokenizer and is used only
+            by the null-control arm of the hard-negative benchmark.
+    """
+    pattern = _SCIENTIFIC_TOKEN if scientific else _PLAIN_WORD
+    return [
+        word for word in pattern.findall((text or "").lower())
+        if word not in _STOP
+    ]
+
+
+def count_tokens(text: str, scientific: bool = True) -> int:
+    """Body-token count using the same tokenizer as retrieval."""
+    return len(tokenize(text, scientific=scientific))
+
+
 def _tok(text: str) -> List[str]:
-    return [w for w in _WORD.findall((text or "").lower()) if w not in _STOP]
+    """Backward-compatible alias for the default scientific tokenizer."""
+    return tokenize(text, scientific=True)
+
+
+def _validate_allowed_regimes(allowed_regimes) -> set[str]:
+    """Validate and normalise a regime collection (a string is one regime)."""
+    if isinstance(allowed_regimes, str):
+        allowed_regimes = [allowed_regimes]
+    allowed = set(allowed_regimes)
+    for value in allowed:
+        validate_execution_regime(value)
+    return allowed
 
 
 def expand_query(text: str) -> str:
@@ -96,10 +146,15 @@ class RAGIndex:
         self.avgdl: float = 0.0
         self.k1 = 1.5
         self.b = 0.75
+        self.scientific: bool = True
 
     @classmethod
-    def build(cls, records: Sequence[dict]) -> "RAGIndex":
+    def build(cls, records: Sequence[dict],
+              scientific: bool = True) -> "RAGIndex":
+        """Build a BM25 index. ``scientific=False`` selects the legacy
+        plain tokenizer (used only as the null control in benchmarks)."""
         idx = cls()
+        idx.scientific = bool(scientific)
         records = list(records)
         # ── Chunking: split long job records at the OPENQASM boundary ──
         # Quantum job records with a circuit dump have the JID/backend/status
@@ -112,7 +167,7 @@ class RAGIndex:
         records = _chunk_circuit_headers(records)
 
         for r in records:
-            terms = _tok(r.get("text", ""))
+            terms = tokenize(r.get("text", ""), scientific=idx.scientific)
             if not terms:
                 continue
             idx.docs.append({
@@ -120,6 +175,7 @@ class RAGIndex:
                 "source_type": r.get("source_type", ""), "doc_id": r.get("doc_id", ""),
                 "text": r.get("text", ""),
                 "source_identity": r.get("source_identity", ""),
+                "execution_regime": r.get("execution_regime", "unknown"),
                 "is_chunked": r.get("is_chunked"),
             })
             tf = Counter(terms)
@@ -140,14 +196,33 @@ class RAGIndex:
             return 0.0
         return math.log(1 + (n - df + 0.5) / (df + 0.5))
 
-    def query(self, text: str, k: int = 5) -> List[dict]:
-        qterms = _tok(expand_query(text))
+    def query(self, text: str, k: int = 5,
+              allowed_regimes=None, scientific=None) -> List[dict]:
+        """Rank documents; optionally require an execution-regime allowlist.
+
+        ``allowed_regimes=None`` disables the filter (backward compatible).
+        When a collection is passed, every value is validated against
+        :data:`quantum_corpus.schema.EXECUTION_REGIMES`, and records whose
+        ``execution_regime`` is not in the collection are excluded. In
+        particular, ``unknown`` records are excluded unless the caller passes
+        ``"unknown"`` explicitly.
+        """
+        allowed = (
+            None if allowed_regimes is None
+            else _validate_allowed_regimes(allowed_regimes)
+        )
+        use_scientific = self.scientific if scientific is None else bool(scientific)
+        qterms = tokenize(expand_query(text), scientific=use_scientific)
         scores: List[float] = [0.0] * len(self.docs)
         for qt in qterms:
             idf = self._idf(qt)
             if idf == 0.0:
                 continue
             for i, tf_map in enumerate(self.term_freqs):
+                if allowed is not None and (
+                    self.docs[i].get("execution_regime", "unknown") not in allowed
+                ):
+                    continue
                 f = tf_map.get(qt, 0)
                 if not f:
                     continue
@@ -165,6 +240,7 @@ class RAGIndex:
                 "project": d["project"], "source_type": d["source_type"],
                 "doc_id": d["doc_id"],
                 "source_identity": d.get("source_identity", ""),
+                "execution_regime": d.get("execution_regime", "unknown"),
                 "snippet": d["text"][:200].replace("\n", " "),
             })
             if len(out) >= k:
@@ -182,15 +258,18 @@ if __name__ == "__main__":
         assert c, m
 
     recs = [
-        {"id": 1, "project": "wormhole", "source_type": "manifest",
-         "doc_id": "w:1", "text": "Circuit 1: OTOC Lyapunov Exponent Measurement. "
-                                  "Measures C(t) = -<[W(t), V]^2> on hw_gamma. 8192 shots."},
-        {"id": 2, "project": "quantum-jobs", "source_type": "job",
-         "doc_id": "job:d5a6", "text": "Quantum job d5a6 on backend hw_alpha, "
-                                       "status Completed, program sampler, 8192 samples."},
-        {"id": 3, "project": "GRE", "source_type": "repo",
-         "doc_id": "GRE:readme", "text": "Sierpinski triangle quantum walk with "
-                                         "golden silver bronze coin angles."},
+        {"id": 1, "project": "example-suite", "source_type": "manifest",
+         "doc_id": "m:1", "execution_regime": "analytical",
+         "text": "Circuit 1: OTOC Lyapunov Exponent Measurement. "
+                 "Measures C(t) = -<[W(t), V]^2> on hw_gamma. 8192 shots."},
+        {"id": 2, "project": "example-jobs", "source_type": "job",
+         "doc_id": "job:d5a6", "execution_regime": "hardware",
+         "text": "Quantum job d5a6 on backend hw_alpha, "
+                 "status Completed, program sampler, 8192 samples."},
+        {"id": 3, "project": "example-docs", "source_type": "repo",
+         "doc_id": "docs/readme", "execution_regime": "ideal_sim",
+         "text": "Sierpinski triangle quantum walk with "
+                 "golden silver bronze coin angles."},
     ]
     idx = RAGIndex.build(recs)
     _ok(len(idx) == 3, f"indexed {len(idx)} docs")
@@ -203,7 +282,19 @@ if __name__ == "__main__":
     _ok(hits and hits[0]["id"] == 2, f"hw_alpha query -> job record: {hits}")
 
     hits = idx.query("sierpinski golden coin")
-    _ok(hits and hits[0]["id"] == 3, f"sierpinski query -> GRE record: {hits}")
+    _ok(hits and hits[0]["id"] == 3, f"sierpinski query -> docs record: {hits}")
+
+    # Regime filtering is strict and excludes the implicit "unknown" default.
+    hits = idx.query("OTOC circuit", k=3, allowed_regimes=["analytical"])
+    _ok([h["id"] for h in hits] == [1], f"analytical gate: {hits}")
+    hits = idx.query("OTOC circuit", k=3, allowed_regimes=["ideal_sim"])
+    _ok(hits == [], f"ideal_sim gate excludes other regimes: {hits}")
+
+    # Scientific tokens survive intact.
+    sci = tokenize("HeH+ STO-3G 6-31G* cc-pVDZ L_norm T_5% 1e-7 (2e,2o)")
+    for token in ("heh+", "sto-3g", "6-31g*", "cc-pvdz", "l_norm",
+                  "t_5%", "1e-7", "(2e,2o)"):
+        _ok(token in sci, f"scientific token preserved: {token} in {sci}")
 
     # empty / no-match query returns []
     _ok(idx.query("zzzznomatch") == [], "no-match query returns empty")

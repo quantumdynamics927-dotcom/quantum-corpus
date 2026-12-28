@@ -21,6 +21,31 @@ from datetime import datetime, timezone
 from typing import Iterable, Optional
 
 
+# ── Execution regimes ────────────────────────────────────────────────────────
+# Single closed vocabulary shared by the schema, the RAG gate and evaluation.
+# "unknown" is a deliberate value: it means the provenance was not declared,
+# and the retrieval gate excludes it unless it is explicitly allowed.
+EXECUTION_REGIMES = (
+    "analytical",
+    "ideal_sim",
+    "noisy_sim",
+    "hardware",
+    "experimental",
+    "unknown",
+)
+DEFAULT_EXECUTION_REGIME = "unknown"
+
+
+def validate_execution_regime(value: str) -> str:
+    """Return a validated regime label or raise ``ValueError``."""
+    if value not in EXECUTION_REGIMES:
+        allowed = ", ".join(EXECUTION_REGIMES)
+        raise ValueError(
+            f"execution_regime={value!r} is not one of: {allowed}"
+        )
+    return value
+
+
 # ── Schema DDL ──────────────────────────────────────────────────────────────
 
 _SCHEMA = """
@@ -37,6 +62,12 @@ CREATE TABLE IF NOT EXISTS corpus_records (
     provenance_url   TEXT,                -- repo URL / local path
     sensitivity      TEXT    NOT NULL,   -- public | internal | sensitive
     risk_tier        INTEGER NOT NULL DEFAULT 0,  -- 0..3
+    execution_regime TEXT    NOT NULL DEFAULT 'unknown',  -- provenance label
+    n_qubits         INTEGER,            -- optional physical metadata
+    shots            INTEGER,
+    depth_2q         INTEGER,
+    noise_model      TEXT,
+    mitigation       TEXT,
     content_hash     TEXT    NOT NULL,   -- sha256 of final (redacted) text -> dedup
     cleaning_version TEXT    NOT NULL,
     source_identity  TEXT    NOT NULL,   -- sha256(project + doc_id + cleaning_version + content_hash + chunk_index)
@@ -49,6 +80,17 @@ CREATE INDEX IF NOT EXISTS idx_corpus_source ON corpus_records(source_type);
 CREATE INDEX IF NOT EXISTS idx_corpus_hash ON corpus_records(content_hash);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_corpus_source_identity ON corpus_records(source_identity);
 """
+
+# Columns added after the 0.4.x schema. ``init_db`` adds them in place so an
+# existing local DB keeps working; old rows receive the documented defaults.
+_MIGRATION_COLUMNS = (
+    ("execution_regime", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ("n_qubits", "INTEGER"),
+    ("shots", "INTEGER"),
+    ("depth_2q", "INTEGER"),
+    ("noise_model", "TEXT"),
+    ("mitigation", "TEXT"),
+)
 
 
 def default_db_path() -> str:
@@ -74,12 +116,38 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _migrate_regime_columns(conn: sqlite3.Connection) -> list[str]:
+    """Add post-0.4 execution-regime columns in place. Returns added names."""
+    existing = {
+        row["name"] for row in conn.execute("PRAGMA table_info(corpus_records)")
+    }
+    added: list[str] = []
+    for name, ddl in _MIGRATION_COLUMNS:
+        if name not in existing:
+            conn.execute(
+                f"ALTER TABLE corpus_records ADD COLUMN {name} {ddl}"
+            )
+            added.append(name)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_corpus_regime "
+        "ON corpus_records(execution_regime)"
+    )
+    return added
+
+
 def init_db(path: Optional[str] = None) -> str:
-    """Create the corpus_records table if absent. Returns the resolved path."""
+    """Create the corpus_records table if absent. Returns the resolved path.
+
+    Existing SQLite databases from 0.4.x are migrated in place: the
+    ``execution_regime`` column is added with default ``"unknown"`` and the
+    optional physical-metadata columns are added as nullable. This is
+    idempotent and safe to call on every startup.
+    """
     path = path or default_db_path()
     conn = _connect(path)
     try:
         conn.executescript(_SCHEMA)
+        _migrate_regime_columns(conn)
         conn.commit()
     finally:
         conn.close()
@@ -104,6 +172,24 @@ class Record:
     sensitivity: str = "internal"
     risk_tier: int = 0
     cleaning_version: str = "v1"
+    # Explicit provenance label. This describes how the record was produced;
+    # it is a declared label, not a verified claim about a particular run.
+    execution_regime: str = DEFAULT_EXECUTION_REGIME
+    # Optional lightweight physical metadata (None = not declared).
+    n_qubits: Optional[int] = None
+    shots: Optional[int] = None
+    depth_2q: Optional[int] = None
+    noise_model: Optional[str] = None
+    mitigation: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        validate_execution_regime(self.execution_regime)
+        for name in ("n_qubits", "shots", "depth_2q"):
+            value = getattr(self, name)
+            if value is not None and (
+                not isinstance(value, int) or isinstance(value, bool) or value < 0
+            ):
+                raise ValueError(f"{name} must be a non-negative int or None")
 
 
 def content_hash(text: str) -> str:
@@ -165,6 +251,7 @@ def write_records(path: str, records: Iterable[Record]) -> tuple[int, int]:
     duplicates = 0
     try:
         for r in records:
+            validate_execution_regime(r.execution_regime)
             ch = content_hash(r.text)
             exists = conn.execute(
                 "SELECT 1 FROM corpus_records WHERE content_hash = ? LIMIT 1", (ch,)
@@ -178,11 +265,15 @@ def write_records(path: str, records: Iterable[Record]) -> tuple[int, int]:
                 "INSERT INTO corpus_records "
                 "(source_type, project, subdomain, doc_id, text, split, "
                 " token_count, source_license, provenance_url, sensitivity, "
-                " risk_tier, content_hash, cleaning_version, source_identity, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " risk_tier, execution_regime, n_qubits, shots, depth_2q, "
+                " noise_model, mitigation, content_hash, cleaning_version, "
+                " source_identity, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (r.source_type, r.project, r.subdomain, r.doc_id, r.text, r.split,
                  int(r.token_count), r.source_license, r.provenance_url,
-                 r.sensitivity, int(r.risk_tier), ch,
+                 r.sensitivity, int(r.risk_tier),
+                 r.execution_regime, r.n_qubits, r.shots, r.depth_2q,
+                 r.noise_model, r.mitigation, ch,
                  r.cleaning_version or CLEANING_VERSION, si, _now()),
             )
             inserted += 1
@@ -216,6 +307,7 @@ def fetch_all(path: str) -> list[dict]:
         cur = conn.execute(
             "SELECT id, source_type, project, subdomain, doc_id, text, split, "
             "token_count, source_license, provenance_url, sensitivity, risk_tier, "
+            "execution_regime, n_qubits, shots, depth_2q, noise_model, mitigation, "
             "content_hash, source_identity "
             "FROM corpus_records ORDER BY id"
         )
@@ -244,6 +336,12 @@ def stats(path: str) -> dict:
                 "FROM corpus_records GROUP BY split"
             ).fetchall()
         }
+        by_regime = {
+            r["execution_regime"]: int(r["n"]) for r in conn.execute(
+                "SELECT execution_regime, COUNT(*) AS n "
+                "FROM corpus_records GROUP BY execution_regime"
+            ).fetchall()
+        }
         toks = conn.execute(
             "SELECT SUM(token_count) AS t FROM corpus_records"
         ).fetchone()["t"]
@@ -255,6 +353,7 @@ def stats(path: str) -> dict:
         "by_source": by_source,
         "by_project": by_project,
         "by_split": by_split,
+        "by_regime": by_regime,
     }
 
 
@@ -271,17 +370,24 @@ if __name__ == "__main__":
     init_db(dbp)  # idempotent
 
     recs = [
-        Record("repo", "GRE", "docs text one", "GRE:docs/a.md", subdomain="docs",
-               source_license="MIT", sensitivity="public"),
-        Record("job", "quantum-jobs", "job xyz circuit", "job:xyz",
-               subdomain="circuits", sensitivity="internal"),
-        Record("repo", "GRE", "docs text one", "GRE:docs/a.md"),  # duplicate hash -> skipped
+        Record("repo", "example-docs", "docs text one", "docs/a.md", subdomain="docs",
+               source_license="MIT", sensitivity="public",
+               execution_regime="analytical", n_qubits=4, shots=None),
+        Record("job", "example-jobs", "job xyz circuit", "job:xyz",
+               subdomain="circuits", sensitivity="internal",
+               execution_regime="hardware", n_qubits=27, shots=8192,
+               depth_2q=12, noise_model="synthetic", mitigation="readout"),
+        Record("repo", "example-docs", "docs text one", "docs/a.md"),  # duplicate hash -> skipped
     ]
     ins, dup = write_records(dbp, recs)
     assert ins == 2 and dup == 1, f"insert/dup got {ins}/{dup}"
 
     rows = fetch_all(dbp)
     assert len(rows) == 2, f"fetch_all got {len(rows)}"
+    assert rows[0]["execution_regime"] == "analytical", rows[0]
+    assert rows[1]["execution_regime"] == "hardware", rows[1]
+    assert rows[1]["shots"] == 8192 and rows[1]["depth_2q"] == 12, rows[1]
+    assert stats(dbp)["by_regime"] == {"analytical": 1, "hardware": 1}
 
     # split + token update
     upd = update_split_and_tokens(dbp, [

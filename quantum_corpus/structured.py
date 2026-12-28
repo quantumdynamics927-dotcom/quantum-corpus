@@ -424,7 +424,7 @@ def self_test() -> None:
         "job fields parsed")
     _ok(p["tags"] == ["Composer"] and p["cost"] == 600, "tags + cost parsed")
 
-    # messy QAP backend -> None (skipped)
+    # messy flat backend -> None (skipped)
     messy = "Quantum job abc on backend <bound method X>, status Completed, program sampler"
     _ok(parse_job_text(messy) is None, "messy backend -> None (skipped)")
     _ok(parse_job_text("not a job record") is None, "non-job -> None")
@@ -520,7 +520,7 @@ def self_test() -> None:
         got = ci[0] if ci else None
         _ok(got == want, f"classify {q!r} -> {got} (want {want})")
     # non-structured -> None
-    _ok(classify_intent("What is the spectral gap in QSG run 042?") is None,
+    _ok(classify_intent("What is the spectral gap in demo run 042?") is None,
         "conceptual question -> None (fall back to retrieval)")
 
     import shutil

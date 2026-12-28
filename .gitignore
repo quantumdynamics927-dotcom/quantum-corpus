@@ -7,3 +7,6 @@ dist/
 .ruff_cache/
 .venv/
 *.db
+
+# Generated canary fixture (regenerate with --check)
+quantum_corpus/eval/canaries.jsonl

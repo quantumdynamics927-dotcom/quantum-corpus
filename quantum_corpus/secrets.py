@@ -55,6 +55,7 @@ from quantum_corpus.redact import (
     _RE_PEM_BEGIN, _RE_CRN_CAND, _RE_CRN_ANCHOR,
     _RE_TOKEN, _RE_JSON_TOKEN, _RE_JSON_APIKEY,
     _RE_ACCOUNT_ID, _RE_BARE_ACCT, MAX_SCAN_BYTES,
+    redact_text,
 )
 
 # ── Layer 2+ patterns ───────────────────────────────────────────────────────
@@ -256,6 +257,121 @@ def contains_credential(text: str) -> bool:
     return _contains_crn(text)
 
 
+def redaction_stress_test() -> dict:
+    """Adversarial, fully synthetic precision/recall check for redaction.
+
+    Every positive string is a fabricated test value (``ZQTEST`` / fake hex);
+    none can authenticate anywhere. The clean half deliberately contains
+    scientific notation and short hashes that must pass through unchanged.
+    """
+    zq = "ZQTEST7f3a9b2c4d1e0123456789"
+    positive_cases = [
+        ("sk_token", f"leaked sk-{zq} end", (f"sk-{zq}",)),
+        ("sk_token_upper", f"leaked SK-{zq.upper()} end", (f"SK-{zq.upper()}",)),
+        ("hf_token", f"leaked hf_{zq} end", (f"hf_{zq}",)),
+        ("hf_token_upper", f"leaked HF_{zq} end", (f"HF_{zq}",)),
+        ("gho_token", f"leaked gho_{zq} end", (f"gho_{zq}",)),
+        ("gho_token_upper", f"leaked GHO_{zq} end", (f"GHO_{zq}",)),
+        ("akia_token", "leaked AKIAZQTEST1234ABC end", ("AKIAZQTEST1234ABC",)),
+        ("xox_token", "leaked xoxb-ZQTEST-1234567890-abcdef end",
+         ("xoxb-ZQTEST-1234567890-abcdef",)),
+        ("xox_token_upper", "leaked XOXB-ZQTEST-1234567890-abcdef end",
+         ("XOXB-ZQTEST-1234567890-abcdef",)),
+        ("email", "contact analyst@example.test for details",
+         ("analyst@example.test",)),
+        ("email_plus_upper", "contact First.Last+tag@Sub.Example.TEST now",
+         ("First.Last+tag@Sub.Example.TEST",)),
+        ("account_id", "ran by AccountId-ZQTEST1234", ("AccountId-ZQTEST1234",)),
+        ("account_id_lower", "ran by accountid-zqtest5678", ("accountid-zqtest5678",)),
+        ("bare_account", "acct 0123456789abcdef0123456789abcdef end",
+         ("0123456789abcdef0123456789abcdef",)),
+        ("bare_account_upper", "acct 0123456789ABCDEF0123456789ABCDEF end",
+         ("0123456789ABCDEF0123456789ABCDEF",)),
+        ("json_token", '{"token": "ZQTESTabcdefghij12345"}',
+         ("ZQTESTabcdefghij12345",)),
+        ("bearer", "Authorization: Bearer ZQTESTabcDEF1234567890ghijKLM",
+         ("ZQTESTabcDEF1234567890ghijKLM",)),
+        ("jwt",
+         "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJaUVRFU1QifQ."
+         "ZQTESTsignature1234567890",
+         ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJaUVRFU1QifQ."
+          "ZQTESTsignature1234567890",)),
+        ("pem", "-----BEGIN RSA PRIVATE KEY-----\nZQTESTPEMBODY\n"
+                "-----END RSA PRIVATE KEY-----", ("ZQTESTPEMBODY",)),
+        ("crn",
+         "crn:v1:test:public:quantum:us-east:"
+         "a/0123456789ABCDEF0123456789ABCDEF:"
+         "11111111-2222-3333-4444-555555555555::",
+         ("0123456789ABCDEF0123456789ABCDEF",)),
+        ("high_entropy", "secret Xk7Qp2Rjs9Lm4VbN6Hc3Yt8Zw1 end",
+         ("Xk7Qp2Rjs9Lm4VbN6Hc3Yt8Zw1",)),
+    ]
+    clean_cases = [
+        "HeH+ STO-3G 6-31G* cc-pVDZ L_norm T_5% epsilon=1e-7 (2e,2o)",
+        "Bell state VQE H2 STO-3G CTQW L_norm GHZ ZZ crosstalk",
+        "sha256: f27de6b6c1156f28; short id f27de6b6",
+        "Quantum job d4mfq9l74pkc7388v73g on backend hw_alpha",
+        "The OTOC circuit measures C(t) = -<[W(t), V]^2> with 8192 shots.",
+        "GHZ ZZ crosstalk 0.021 with readout mitigation; (4e,4o) active space.",
+    ]
+
+    gaps = []
+    detected = 0
+    for family, text, secrets in positive_cases:
+        masked, _ = scan_and_mask(text)
+        if masked != text and all(secret not in masked for secret in secrets):
+            detected += 1
+        else:
+            gaps.append({"family": family, "masked": masked})
+
+    false_positives = []
+    for text in clean_cases:
+        masked, _ = scan_and_mask(text)
+        if masked != text:
+            false_positives.append({"text": text, "masked": masked})
+
+    total_positive = len(positive_cases)
+    total_clean = len(clean_cases)
+    recall = detected / total_positive if total_positive else 1.0
+    false_positive_rate = (
+        len(false_positives) / total_clean if total_clean else 0.0
+    )
+    denominator = detected + len(false_positives)
+    precision = detected / denominator if denominator else 1.0
+
+    # Ingestion-level layer (emails are intentionally preserved there).
+    ingestion_cases = [
+        ("token", f"token gho_{zq}", f"gho_{zq}"),
+        ("account_id", "AccountId-ZQTEST1234", "AccountId-ZQTEST1234"),
+        ("bare_account", "0123456789abcdef0123456789abcdef",
+         "0123456789abcdef0123456789abcdef"),
+        ("pem", "-----BEGIN RSA PRIVATE KEY-----\nZQTESTPEMBODY\n"
+                "-----END RSA PRIVATE KEY-----", "ZQTESTPEMBODY"),
+    ]
+    ingestion_detected = 0
+    for _family, text, secret in ingestion_cases:
+        masked, _ = redact_text(text)
+        if secret not in masked:
+            ingestion_detected += 1
+
+    return {
+        "synthetic": True,
+        "positive_cases": total_positive,
+        "clean_cases": total_clean,
+        "detected": detected,
+        "precision": float(precision),
+        "recall": float(recall),
+        "false_positive_rate": float(false_positive_rate),
+        "false_positives": false_positives,
+        "gaps": gaps,
+        "ingestion_cases": len(ingestion_cases),
+        "ingestion_recall": (
+            ingestion_detected / len(ingestion_cases)
+            if ingestion_cases else 1.0
+        ),
+    }
+
+
 def mask_response(obj: Any) -> Any:
     """Recursively mask every string in an outbound dict/list/tuple payload.
 
@@ -369,5 +485,12 @@ if __name__ == "__main__":
         f"mask_response masked all nested fields: {blob!r}")
     _ok("d4mfq9l74pkc7388v73g" in str(out["citations"][0]["title"]),
         "job id in title preserved by mask_response")
+
+    stress = redaction_stress_test()
+    _ok(stress["recall"] == 1.0, f"redaction stress recall: {stress}")
+    _ok(stress["false_positive_rate"] == 0.0,
+        f"redaction stress false positives: {stress['false_positives']}")
+    _ok(stress["ingestion_recall"] == 1.0,
+        f"ingestion redaction recall: {stress['ingestion_recall']}")
 
     print("SELF-TEST PASSED")

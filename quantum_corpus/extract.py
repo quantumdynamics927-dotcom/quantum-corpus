@@ -12,8 +12,8 @@ Record (identifiers + credential tokens removed, research content kept).
 
 Sources:
   * extract_repo(root, project, license, sensitivity, provenance_url)
-  * extract_jobs_zip(zip_path, project)        # E:\\Descargas\\workloads*.zip
-  * extract_jobs_dir(dir_path, project)        # QAP data/quantum_jobs (loose)
+  * extract_jobs_zip(zip_path, project)        # workload zip export
+  * extract_jobs_dir(dir_path, project)        # flat job-info directory
   * extract_manifest(path, project)                # wormhole_experiment_manifest.json
   * extract_workload_csv(path, project)            # all_time-workloads*.csv (summary)
   * extract_pdf(path, project)                     # optional (PyMuPDF)
@@ -218,7 +218,7 @@ def _json_to_text(obj, depth: int = 0) -> str:
 def _job_record_from_info(info: dict, project: str, num_samples: int,
                            provenance: str) -> Tuple[List[Record], Dict[str, int]]:
     """Build a job record from an info dict. Schema-adaptive: handles both the
-    cloud zip format (id/state/program/params.pubs) and the QAP format
+    cloud zip format (id/state/program/params.pubs) and the flat format
     (job_id/status/program_id/params)."""
     if not isinstance(info, dict):
         return [], {"_non_dict_info": 1}
@@ -232,7 +232,7 @@ def _job_record_from_info(info: dict, project: str, num_samples: int,
     prog = info.get("program")
     program = prog.get("id") if isinstance(prog, dict) else (
         info.get("program_id") or (prog if isinstance(prog, str) else "") or "")
-    # QASM lives in params.pubs[0][0] (cloud) or params.circuit (QAP) or
+    # QASM lives in params.pubs[0][0] (cloud) or params.circuit (flat) or
     # params itself if it's a string.
     qasm = ""
     params = info.get("params")
@@ -273,7 +273,7 @@ def _extract_job_pair(info, result, project: str,
         except Exception:
             num_samples = 0
     elif isinstance(result, str):
-        # QAP-style: a Qiskit object repr like "...num_shots=8192, num_bits=127..."
+        # flat-style: a Qiskit object repr like "...num_shots=8192, num_bits=127..."
         m = re.search(r"num_shots=(\d+)", result)
         num_samples = int(m.group(1)) if m else 0
     return _job_record_from_info(info, project, num_samples, provenance)
@@ -539,30 +539,30 @@ if __name__ == "__main__":
     recs, c = extract_jobs_zip(os.path.join(tmp, "nope.zip"))
     _ok(recs == [] and c.get("_bad_zip") == 1, "bad zip handled")
 
-    # QAP-schema job: job_id/program_id/top-level status + a Qiskit-repr STRING
+    # flat-schema job: job_id/program_id/top-level status + a Qiskit-repr STRING
     # result (not a dict). Must not crash; num_shots parsed from the repr.
-    qap_info = {"job_id": "d4mfl02v0j9c73e69300", "status": "Completed",
+    flat_info = {"job_id": "d4mfl02v0j9c73e69300", "status": "Completed",
                 "created": "2025-12-31T00:25:30Z", "ended": "2025-12-31T00:25:37Z",
                 "backend": "hw_alpha", "program_id": "sampler",
                 "params": {"circuit": "OPENQASM 3.0; qreg q[2]; h q[0];"}}
-    qap_result_str = ("PrimitiveResult([SamplerPubResult(data=DataBin(meas=BitArray("
+    flat_result_str = ("PrimitiveResult([SamplerPubResult(data=DataBin(meas=BitArray("
                       "<shape=(), num_shots=8192, num_bits=127>)))])")
-    recs, c = _extract_job_pair(qap_info, qap_result_str, "quantum-jobs", "qap")
-    _ok(len(recs) >= 1, f"QAP-schema job ingested: {len(recs)}")
-    _ok("d4mfl02v0j9c73e69300" in recs[0].text, "QAP job_id kept")
-    _ok("hw_alpha" in recs[0].text and "sampler" in recs[0].text, "QAP backend/program kept")
+    recs, c = _extract_job_pair(flat_info, flat_result_str, "quantum-jobs", "flat")
+    _ok(len(recs) >= 1, f"flat-schema job ingested: {len(recs)}")
+    _ok("d4mfl02v0j9c73e69300" in recs[0].text, "flat job_id kept")
+    _ok("hw_alpha" in recs[0].text and "sampler" in recs[0].text, "flat backend/program kept")
     _ok("Measurement samples: 8192" in recs[0].text, "num_shots parsed from repr string")
-    _ok("h q[0]" in recs[0].text, "QAP params.circuit QASM kept")
+    _ok("h q[0]" in recs[0].text, "flat params.circuit QASM kept")
 
-    # QAP-style loose dir with a string-result file -> extract_jobs_dir
-    qd = os.path.join(tmp, "qap_jobs")
+    # flat-style loose dir with a string-result file -> extract_jobs_dir
+    qd = os.path.join(tmp, "flat_jobs")
     os.makedirs(qd)
     with open(os.path.join(qd, "JOB1-info.json"), "w", encoding="utf-8") as f:
-        json.dump(qap_info, f)
+        json.dump(flat_info, f)
     with open(os.path.join(qd, "JOB1-result.json"), "w", encoding="utf-8") as f:
-        f.write('"' + qap_result_str + '"')  # JSON-encoded string
+        f.write('"' + flat_result_str + '"')  # JSON-encoded string
     recs, c = extract_jobs_dir(qd, "quantum-jobs", qd)
-    _ok(len(recs) >= 1 and "hw_alpha" in recs[0].text, "QAP loose dir ingested without crash")
+    _ok(len(recs) >= 1 and "hw_alpha" in recs[0].text, "flat loose dir ingested without crash")
 
     # non-dict info -> skipped gracefully
     recs, c = _extract_job_pair("not a dict", {}, "quantum-jobs", "x")

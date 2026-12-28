@@ -1,0 +1,79 @@
+{
+  "synthetic": true,
+  "description": "Fully synthetic example manifest for documentation and tests. It contains no real corpus, project, hardware or personal-path information.",
+  "schema": "quantum-corpus-manifest/1",
+  "corpus_hash": "0000000000000000",
+  "splits": {
+    "train.jsonl": {
+      "rows": 6,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "val.jsonl": {
+      "rows": 2,
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    "hard_dev.jsonl": {
+      "rows": 2,
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  },
+  "total_rows": 10,
+  "unique_normalized": 10,
+  "subdomains": {
+    "docs": 5,
+    "notes": 3,
+    "records": 2
+  },
+  "split_policy": "source_disjoint_capped_v2",
+  "split_seed": 42,
+  "sampling_method": "sha256(seed, record_id)",
+  "max_rows_per_source": 4,
+  "pre_cap_rows": 12,
+  "post_cap_rows": 10,
+  "retained_fraction": 0.833333,
+  "source_entropy": 1.609438,
+  "source_entropy_by_split": {
+    "train": 1.098612,
+    "val": 0.693147,
+    "hard_dev": 0.693147
+  },
+  "capped_sources": [
+    {
+      "source_id": "source-alpha",
+      "original_rows": 6,
+      "retained_rows": 4,
+      "excluded_rows": 2,
+      "retained_fraction": 0.666667
+    }
+  ],
+  "near_duplicate_threshold": 0.8,
+  "max_cross_split_jaccard": 0.0,
+  "near_duplicate_pairs": [],
+  "max_source_row_share": {
+    "train": 0.3333,
+    "val": 0.5,
+    "hard_dev": 0.5
+  },
+  "excluded_by_cap": {
+    "path": "excluded_by_cap.jsonl",
+    "rows": 2,
+    "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+  },
+  "source_counts": {
+    "train": 3,
+    "val": 1,
+    "hard_dev": 1
+  },
+  "source_overlap": {
+    "train_val": 0,
+    "train_hard_dev": 0,
+    "val_hard_dev": 0
+  },
+  "text_overlap": {
+    "train_val": 0,
+    "train_hard_dev": 0,
+    "val_hard_dev": 0
+  },
+  "corpus_revision": 1,
+  "scope": "synthetic example only"
+}

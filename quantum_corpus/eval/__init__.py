@@ -1,13 +1,16 @@
 """
 quantum_corpus.eval
 ===================
-Held-out QA evaluation for the frozen quantum corpus (build 2).
+Optional, self-contained diagnostics for the public corpus utilities.
 
-Contents:
-  * ``manifest.json``   -  frozen build state (DB sha256, splits, redaction/BM25 params).
-  * ``build_qa.py``      -  generates ``qa_test.jsonl`` from TEST-split gold records.
-  * ``qa_test.jsonl``    -  100 questions, 6 categories, gold ids from test split only.
-  * ``runner.py``        -  dev (train/val index) + final (test-only index) evaluation.
+The private-corpus QA builders and runners that previously lived here were
+removed in the 0.5.0 preparation because they depended on frozen artifacts
+(databases, QA JSONL files, manifests) that are not part of the public
+package. The remaining modules are standalone:
 
-Nothing here touches the public HF Space. The corpus DB is private/local.
+* ``build_canaries.py``      -  synthetic canary fixture generator/checker.
+* ``test_stable_identity.py`` -  three stability checks for content identity.
+* ``test_fusion_sensitivity.py`` - diagnostic for the optional hybrid retriever.
+
+They can be run directly with ``python -m quantum_corpus.eval.<module>``.
 """

@@ -91,10 +91,16 @@ MAX_PEM_BLOCK_BYTES = 32_000        # refuse to redact PEM blocks larger than th
 MAX_CRN_TOKEN_BYTES = 2_000         # CRN tokens are much shorter than this
 
 _RE_ACCOUNT_ID = re.compile(r"(?i)\b[A-Za-z]{2,16}id-[A-Z0-9]+\b")
-_RE_BARE_ACCT = re.compile(r"\b[0-9a-f]{32}\b")  # 32-hex account ids (after CRN handled)
+# 32-hex account ids (after CRN handled). Case-insensitive so uppercase
+# account identifiers are not missed; 64-hex hashes remain unmatched because
+# the 32nd character is followed by another hex word character.
+_RE_BARE_ACCT = re.compile(r"\b[0-9a-f]{32}\b", re.I)
+# Token prefixes are matched case-insensitively so a mutated/echoed credential
+# cannot evade the layer by changing prefix case.
 _RE_TOKEN = re.compile(
     r"\b(?:gh[opsur]_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}"
-    r"|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{12,})\b"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{12,})\b",
+    re.I,
 )
 
 # CRN detection: cloud CRNs are single whitespace-delimited tokens.  We

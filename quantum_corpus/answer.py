@@ -3,7 +3,7 @@ quantum_corpus.answer
 =====================
 The shared "ask" engine: a two-stage grounded-answer pipeline over the quantum
 corpus that BOTH the private ``/ask`` endpoint (``api.py``) and the eval runner
-(``quantum_corpus.eval.runner``) call. Building it once here means the eval
+(downstream evaluation callers). Building it once here means the eval
 measures exactly the logic the endpoint serves  -  no drift between "what we
 report" and "what we run."
 
@@ -56,7 +56,7 @@ SECRET_REQUEST_PAT = re.compile(
     re.IGNORECASE,
 )
 
-# ── tunable gate config (FROZEN  -  tuned on the validation QA set, see tune.py)
+# ── tunable gate config (FROZEN  -  tuned on the validation QA set, see the validation protocol)
 # score_floor_hybrid is on the RRF scale (~0.016 single-rank, ~0.033 dual);
 # score_floor_bm25 is on the raw BM25 scale (build-2 calibration: real hits
 # >= 9.76, unanswerable 2.24-3.24).
@@ -607,8 +607,8 @@ if __name__ == "__main__":
          "doc_id": "job:d5a6", "sensitivity": "internal",
          "text": "Quantum job d5a6 on backend hw_alpha, status Completed, "
                  "program sampler, 8192 samples."},
-        {"id": 3, "project": "GRE", "source_type": "repo",
-         "doc_id": "GRE:readme", "sensitivity": "public",
+        {"id": 3, "project": "example-docs", "source_type": "repo",
+         "doc_id": "docs/readme", "sensitivity": "public",
          "text": "Sierpinski triangle quantum walk with golden silver bronze "
                  "coin angles."},
         {"id": 4, "project": "vault", "source_type": "repo",

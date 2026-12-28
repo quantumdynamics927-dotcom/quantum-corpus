@@ -6,8 +6,8 @@ import quantum_corpus
 from quantum_corpus import rag, redact
 
 
-def test_version_is_041():
-    assert quantum_corpus.__version__ == "0.4.1"
+def test_version_is_050():
+    assert quantum_corpus.__version__ == "0.5.0"
 
 
 def test_rag_index_retrieves_relevant_record():

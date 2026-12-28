@@ -1,31 +1,31 @@
 """
 quantum_corpus.freeze
 =====================
-Reproducible corpus freeze: source-disjoint capped split + manifest + gate.
+Reproducible corpus freeze: source-disjoint capped split + manifest + gates.
 
-Exposes the exp-004 revision-2 corpus policy (``source_disjoint_capped_v1``):
+Policy ``source_disjoint_capped_v2``:
 
   * whole source groups are assigned to exactly one partition (source-disjoint);
   * a deterministic per-source row cap (``max_rows_per_source``) is applied
-    BEFORE allocation, so the retained rows do not depend on which split a
-    source lands in;
+    BEFORE allocation using ``sha256(seed, record_id)`` priority, so the
+    retained rows are independent of input order;
+  * source groups that share near-duplicate text (exact shingle Jaccard >= the
+    configured threshold) are merged before allocation, so two different
+    sources cannot leak almost-identical text across partitions;
   * rows beyond the cap are preserved in ``excluded_by_cap.jsonl`` (recorded,
-    not deleted) for audit and optional long-tail eval segments;
-  * the manifest carries ``corpus_revision``, ``max_source_share_gate_threshold``,
-    and cap/exclusion provenance + hashes;
-  * an opt-in ``max_source_row_share <= 0.25`` gate  -  tiny synthetic corpora
-    cannot satisfy it by construction, so it is only enforced when
-    ``--max-source-share`` is passed.
-
-The GRE long-tail evaluation segment
-(``eval_segments/gre_runtime_jobdata_longtail.jsonl``) is a SEPARATE challenge
-metric and is NOT part of the primary train/val/hard_dev corpus.
+    not deleted);
+  * the manifest records the retained fraction, source entropy
+    ``H_src = -sum(p_s * ln(p_s))``, cap/exclusion provenance, and a
+    cross-partition near-duplicate audit with ``max_cross_split_jaccard``;
+  * an opt-in ``max_source_row_share <= 0.25`` gate is enforced only when
+    ``--max-source-share`` is passed (tiny synthetic corpora cannot satisfy it).
 
 CLI::
 
     quantum-corpus-freeze --corpus-dir <deduped> --output-dir <out> \
         --max-rows-per-source 400 --max-source-share 0.25 --revision 2
-    quantum-corpus-validate --manifest <MANIFEST.json> --corpus-dir <out>
+    quantum-corpus-validate --manifest <MANIFEST.json> --corpus-dir <out> \
+        --near-dup-threshold 0.80
 """
 
 from __future__ import annotations
@@ -33,17 +33,21 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import random
 import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from quantum_corpus.split import (
+    DEFAULT_MINHASH_HASHES,
+    DEFAULT_NEAR_DUPLICATE_THRESHOLD,
+    cross_split_duplicate_report,
+    hash_sample_rows,
+    source_entropy,
+)
+
 # Split policy identifier recorded in split_meta.json and MANIFEST.json.
-# v1 = whole source groups assigned to exactly one partition.
-# capped_v1 = same, plus a deterministic per-source row cap applied before
-# allocation so no single source can dominate a partition.
-SPLIT_POLICY = "source_disjoint_capped_v1"
+SPLIT_POLICY = "source_disjoint_capped_v2"
 
 # Default per-source row cap. Configurable via --max-rows-per-source.
 DEFAULT_MAX_ROWS_PER_SOURCE = 400
@@ -58,10 +62,10 @@ MIN_SOURCE_GROUPS = 3
 _SPLIT_NAMES = {"train": "train", "val": "val", "hard_dev": "hard_dev"}
 
 
-# ── Split (source_disjoint_capped_v1) ────────────────────────────────────────
+# ── Split (source_disjoint_capped_v2) ────────────────────────────────────────
 
 def _source_of(row: dict) -> str:
-    """Source identifier for a row (matches workers.corpus.split._src)."""
+    """Source identifier for a row (the grouping unit for source-disjointness)."""
     return row.get("source_id", row.get("source", row.get("domain", "unknown")))
 
 
@@ -71,19 +75,15 @@ def split_source_disjoint_capped(
     train_pct: float = 0.80,
     val_pct: float = 0.10,
     max_rows_per_source: int = DEFAULT_MAX_ROWS_PER_SOURCE,
+    near_duplicate_threshold: float | None = DEFAULT_NEAR_DUPLICATE_THRESHOLD,
+    minhash_hashes: int = DEFAULT_MINHASH_HASHES,
 ) -> tuple[list[dict], list[dict], list[dict], list[dict], dict]:
-    """
-    Split rows into train/val/hard_dev with the source_disjoint_capped_v1 policy.
+    """Split rows into train/val/hard_dev with ``source_disjoint_capped_v2``.
 
-    Every source group is assigned wholly to exactly one partition; no source is
-    sliced across train/val/hard_dev. Before allocation, each source group is
-    capped at ``max_rows_per_source`` rows (deterministic: rows are shuffled with
-    the split seed, then the first N are retained). Rows beyond the cap are
-    returned as ``excluded`` (preserved, not deleted).
-
-    Returns ``(train, val, hard_dev, excluded, meta)`` where ``meta`` records the
-    policy, seed, cap, pre/post-cap row counts, capped sources, and the
-    source/text overlap + max_source_row_share metrics.
+    Each source is capped by ``sha256(seed, record_id)`` priority (never by
+    arrival order), then sources sharing near-duplicate text are merged into
+    one group. Whole groups are assigned to exactly one partition. Rows beyond
+    the cap are returned as ``excluded`` (preserved, not deleted).
     """
     if not rows:
         raise ValueError("split_source_disjoint_capped: no rows to split")
@@ -92,52 +92,100 @@ def split_source_disjoint_capped(
     for row in rows:
         by_source[_source_of(row)].append(row)
 
-    n_groups = len(by_source)
-    if n_groups < MIN_SOURCE_GROUPS:
+    source_keys = sorted(by_source)
+    if len(source_keys) < MIN_SOURCE_GROUPS:
         raise ValueError(
             f"source-disjoint split requires >={MIN_SOURCE_GROUPS} independent "
-            f"source groups, got {n_groups}. Refusing to slice sources across "
-            f"partitions  -  real corpus freezing must fail when groups are too "
-            f"few for a meaningful split."
+            f"source groups, got {len(source_keys)}. Refusing to slice sources "
+            f"across partitions."
         )
 
-    # Deterministic ordering: shuffle the group keys, then rows within each
-    # group, both driven by the fixed seed.
-    rng = random.Random(seed)
-    group_keys = list(by_source.keys())
-    rng.shuffle(group_keys)
-    for k in group_keys:
-        rng.shuffle(by_source[k])
-
-    # Deterministic per-source cap. Applied BEFORE allocation so the retained
-    # rows do not depend on which split a source lands in. Rows beyond the cap
-    # are excluded from training/evaluation but preserved (recorded, not
-    # deleted) for audit and optional long-tail eval segments.
     pre_cap_rows = len(rows)
-    capped_sources: list[dict] = []
+    retained_by_source: dict[str, list[dict]] = {}
     excluded_rows: list[dict] = []
-    rows_dropped_by_cap = 0
-    if max_rows_per_source and max_rows_per_source > 0:
-        for k in group_keys:
-            n = len(by_source[k])
-            if n > max_rows_per_source:
-                dropped = n - max_rows_per_source
-                rows_dropped_by_cap += dropped
-                capped_sources.append({
-                    "source_id": k,
-                    "original_rows": n,
-                    "retained_rows": max_rows_per_source,
-                    "excluded_rows": dropped,
-                })
-                excluded_rows.extend(by_source[k][max_rows_per_source:])
-                by_source[k] = by_source[k][:max_rows_per_source]
+    capped_sources: list[dict] = []
 
-    # Whole-group allocation. The ratio target applies to SOURCE GROUPS, not
-    # rows: each partition receives ~train_pct / val_pct of the source groups so
-    # every partition has genuine source diversity. Row counts are approximate
-    # (whole groups can't be sliced) and are recorded in the result. Targeting
-    # rows instead would let a few huge groups swallow a partition (e.g. a val
-    # split 85% from one document), which is not a meaningful held-out set.
+    # Deterministic hash sampling. Order-independent, unlike arrival-order
+    # truncation.
+    for source_key in source_keys:
+        group = by_source[source_key]
+        retained, dropped = hash_sample_rows(
+            group, max_rows_per_source, seed=seed
+        )
+        retained_by_source[source_key] = retained
+        excluded_rows.extend(dropped)
+        if dropped:
+            capped_sources.append({
+                "source_id": source_key,
+                "original_rows": len(group),
+                "retained_rows": len(retained),
+                "excluded_rows": len(dropped),
+                "retained_fraction": round(len(retained) / len(group), 6),
+            })
+
+    # Merge source groups that share near-duplicate documents. This is what
+    # prevents two different sources with almost identical text from being
+    # placed in different partitions.
+    retained_rows = [
+        row for source_key in source_keys
+        for row in retained_by_source[source_key]
+    ]
+    probe_docs = [
+        {
+            "id": f"probe-{index}",
+            "source_id": _source_of(row),
+            "text": row.get("text", ""),
+        }
+        for index, row in enumerate(retained_rows)
+    ]
+    if near_duplicate_threshold is None:
+        mapping = {source_key: source_key for source_key in source_keys}
+        clusters = {source_key: [source_key] for source_key in source_keys}
+        near_duplicate_pairs: list[dict] = []
+    else:
+        from quantum_corpus.split import group_near_duplicates
+
+        grouping = group_near_duplicates(
+            probe_docs,
+            group_key="source_id",
+            threshold=near_duplicate_threshold,
+            n_hashes=minhash_hashes,
+            seed=seed,
+        )
+        mapping = {
+            source_key: grouping["mapping"].get(source_key, source_key)
+            for source_key in source_keys
+        }
+        merged: dict[str, list[str]] = defaultdict(list)
+        for source_key, root in mapping.items():
+            merged[root].append(source_key)
+        clusters = {
+            root: sorted(members) for root, members in sorted(merged.items())
+        }
+        near_duplicate_pairs = list(grouping["pairs"])
+
+    cluster_rows: dict[str, list[dict]] = defaultdict(list)
+    for source_key in source_keys:
+        cluster_rows[mapping[source_key]].extend(
+            retained_by_source[source_key]
+        )
+    cluster_keys = sorted(cluster_rows)
+    n_groups = len(cluster_keys)
+    if n_groups < MIN_SOURCE_GROUPS:
+        raise ValueError(
+            f"near-duplicate merging left {n_groups} source cluster(s); "
+            f"need >={MIN_SOURCE_GROUPS} for a meaningful split."
+        )
+
+    # Deterministic pseudo-random allocation of whole clusters.
+    cluster_keys.sort(
+        key=lambda key: (
+            hashlib.sha256(
+                f"{int(seed)}\x1fcluster\x1f{key}".encode("utf-8", "replace")
+            ).hexdigest(),
+            key,
+        )
+    )
     target_train_groups = train_pct * n_groups
     target_val_groups = val_pct * n_groups
 
@@ -145,32 +193,37 @@ def split_source_disjoint_capped(
     val_rows: list[dict] = []
     hard_dev_rows: list[dict] = []
 
-    i = 0
-    acc_train_groups = 0
-    while i < n_groups and acc_train_groups < target_train_groups and (n_groups - i) > 2:
-        g = group_keys[i]
-        train_rows.extend(by_source[g])
-        acc_train_groups += 1
-        i += 1
+    index = 0
+    train_groups = 0
+    while (
+        index < n_groups
+        and train_groups < target_train_groups
+        and (n_groups - index) > 2
+    ):
+        train_rows.extend(cluster_rows[cluster_keys[index]])
+        train_groups += 1
+        index += 1
 
-    acc_val_groups = 0
-    while i < n_groups and acc_val_groups < target_val_groups and (n_groups - i) > 1:
-        g = group_keys[i]
-        val_rows.extend(by_source[g])
-        acc_val_groups += 1
-        i += 1
+    val_groups = 0
+    while (
+        index < n_groups
+        and val_groups < target_val_groups
+        and (n_groups - index) > 1
+    ):
+        val_rows.extend(cluster_rows[cluster_keys[index]])
+        val_groups += 1
+        index += 1
 
-    for j in range(i, n_groups):
-        g = group_keys[j]
-        hard_dev_rows.extend(by_source[g])
+    for remaining in range(index, n_groups):
+        hard_dev_rows.extend(cluster_rows[cluster_keys[remaining]])
 
-    # Verify the source-disjoint + text-disjoint invariants.
-    train_sources = {_source_of(r) for r in train_rows}
-    val_sources = {_source_of(r) for r in val_rows}
-    hard_sources = {_source_of(r) for r in hard_dev_rows}
-    train_texts = {r.get("text", "") for r in train_rows}
-    val_texts = {r.get("text", "") for r in val_rows}
-    hard_texts = {r.get("text", "") for r in hard_dev_rows}
+    # Verify source-disjointness and exact-text disjointness.
+    train_sources = {_source_of(row) for row in train_rows}
+    val_sources = {_source_of(row) for row in val_rows}
+    hard_sources = {_source_of(row) for row in hard_dev_rows}
+    train_texts = {row.get("text", "") for row in train_rows}
+    val_texts = {row.get("text", "") for row in val_rows}
+    hard_texts = {row.get("text", "") for row in hard_dev_rows}
 
     assert train_sources.isdisjoint(val_sources), "train/val source overlap!"
     assert train_sources.isdisjoint(hard_sources), "train/hard_dev source overlap!"
@@ -195,15 +248,12 @@ def split_source_disjoint_capped(
         "val_hard_dev": len(val_texts & hard_texts),
     }
 
-    # Largest single source's share of each partition's rows. A partition whose
-    # rows come mostly from one source is not a representative held-out set, so
-    # this is gated (max_source_row_share <= 0.25) at freeze time.
     def _max_share(dist: dict, n_rows: int) -> float:
         return round(max(dist.values()) / n_rows, 4) if dist and n_rows else 0.0
 
-    train_src_counts = Counter(_source_of(r) for r in train_rows)
-    val_src_counts = Counter(_source_of(r) for r in val_rows)
-    hard_src_counts = Counter(_source_of(r) for r in hard_dev_rows)
+    train_src_counts = Counter(_source_of(row) for row in train_rows)
+    val_src_counts = Counter(_source_of(row) for row in val_rows)
+    hard_src_counts = Counter(_source_of(row) for row in hard_dev_rows)
 
     max_source_row_share = {
         "train": _max_share(train_src_counts, len(train_rows)),
@@ -211,14 +261,35 @@ def split_source_disjoint_capped(
         "hard_dev": _max_share(hard_src_counts, len(hard_dev_rows)),
     }
 
+    post_cap_rows = len(train_rows) + len(val_rows) + len(hard_dev_rows)
+    all_retained = train_rows + val_rows + hard_dev_rows
+    retained_counts = Counter(_source_of(row) for row in all_retained)
+    source_entropy_by_split = {
+        "train": source_entropy(dict(train_src_counts)),
+        "val": source_entropy(dict(val_src_counts)),
+        "hard_dev": source_entropy(dict(hard_src_counts)),
+    }
+
     meta = {
         "split_policy": SPLIT_POLICY,
         "split_seed": seed,
+        "sampling_method": "sha256(seed, record_id)",
         "max_rows_per_source": max_rows_per_source,
         "pre_cap_rows": pre_cap_rows,
-        "post_cap_rows": len(train_rows) + len(val_rows) + len(hard_dev_rows),
+        "post_cap_rows": post_cap_rows,
+        "retained_fraction": (
+            round(post_cap_rows / pre_cap_rows, 6) if pre_cap_rows else 0.0
+        ),
         "capped_sources": capped_sources,
-        "rows_dropped_by_cap": rows_dropped_by_cap,
+        "rows_dropped_by_cap": len(excluded_rows),
+        "source_entropy": source_entropy(dict(retained_counts)),
+        "source_entropy_by_split": source_entropy_by_split,
+        "near_duplicate_threshold": (
+            None if near_duplicate_threshold is None
+            else float(near_duplicate_threshold)
+        ),
+        "near_duplicate_clusters": clusters,
+        "near_duplicate_pairs": near_duplicate_pairs,
         "max_source_row_share": max_source_row_share,
         "source_counts": source_counts,
         "source_overlap": source_overlap,
@@ -258,15 +329,18 @@ def build_manifest(
     revision: int | None = None,
     max_source_share_threshold: float | None = None,
     scope: str | None = None,
+    near_duplicate_threshold: float = DEFAULT_NEAR_DUPLICATE_THRESHOLD,
+    minhash_hashes: int = DEFAULT_MINHASH_HASHES,
 ) -> dict:
     """
     Build a frozen-corpus manifest from a directory with train/val/hard_dev
-    JSONL split files. Mirrors workers.corpus.version.build_manifest.
+    JSONL split files.
 
     Only the three primary splits are part of the frozen corpus.
     excluded_by_cap.jsonl (rows dropped by the per-source cap) is an audit
     artifact, not a split, and must not enter the corpus hash or the
-    unique/subdomain tallies.
+    unique/subdomain tallies. The manifest also records the retained fraction,
+    source entropy and the cross-partition near-duplicate audit.
     """
     splits = {}
     split_rows: dict[str, list[dict]] = {}
@@ -342,18 +416,41 @@ def build_manifest(
         "hard_dev": _max_share(hard_src_counts, len(split_rows.get("hard_dev", []))),
     }
 
+    # Cross-partition near-duplicate audit. This is computed from the frozen
+    # split files themselves (independent of the split-time grouping claim).
+    near_duplicate_audit = cross_split_duplicate_report(
+        split_rows,
+        threshold=near_duplicate_threshold,
+        n_hashes=minhash_hashes,
+    )
+
     # Rows excluded by the per-source cap are preserved (not deleted) for audit
-    # and optional long-tail eval segments. Record their location + hash.
+    # and optional long-tail eval segments. Record their location + hash. The
+    # path is kept relative so a generated manifest does not leak a local
+    # absolute path.
     excluded_path = corpus_dir / "excluded_by_cap.jsonl"
     excluded_by_cap = None
     if excluded_path.exists():
         excluded_by_cap = {
-            "path": str(excluded_path.resolve()),
+            "path": excluded_path.name,
             "rows": sum(1 for _ in open(excluded_path, encoding="utf-8")),
             "sha256": _hash_file(excluded_path),
         }
 
     meta = _load_split_meta(corpus_dir)
+    pre_cap_rows = meta.get("pre_cap_rows")
+    post_cap_rows = len(all_rows)
+    retained_fraction = meta.get("retained_fraction")
+    if retained_fraction is None and pre_cap_rows:
+        retained_fraction = round(post_cap_rows / pre_cap_rows, 6)
+
+    retained_counts = Counter(_source_of(row) for row in all_rows)
+    source_entropy_by_split = {
+        split: source_entropy(
+            dict(Counter(_source_of(row) for row in rows))
+        )
+        for split, rows in split_rows.items()
+    }
 
     manifest = {
         "corpus_hash": corpus_hash,
@@ -363,10 +460,19 @@ def build_manifest(
         "subdomains": subdomains,
         "split_policy": meta.get("split_policy", SPLIT_POLICY),
         "split_seed": meta.get("split_seed", 42),
+        "sampling_method": meta.get("sampling_method", "sha256(seed, record_id)"),
         "max_rows_per_source": meta.get("max_rows_per_source"),
-        "pre_cap_rows": meta.get("pre_cap_rows"),
-        "post_cap_rows": meta.get("post_cap_rows"),
+        "pre_cap_rows": pre_cap_rows,
+        "post_cap_rows": post_cap_rows,
+        "retained_fraction": retained_fraction,
+        "source_entropy": source_entropy(dict(retained_counts)),
+        "source_entropy_by_split": source_entropy_by_split,
         "capped_sources": meta.get("capped_sources", []),
+        "near_duplicate_threshold": float(near_duplicate_threshold),
+        "max_cross_split_jaccard": near_duplicate_audit[
+            "max_cross_split_jaccard"
+        ],
+        "near_duplicate_pairs": near_duplicate_audit["pairs"],
         "max_source_row_share": max_source_row_share,
         "excluded_by_cap": excluded_by_cap,
         "source_counts": source_counts,
@@ -401,12 +507,17 @@ def gate_max_source_share(manifest: dict, threshold: float = DEFAULT_MAX_SOURCE_
 
 # ── Validate ─────────────────────────────────────────────────────────────────
 
-def validate_manifest(manifest_path: Path, corpus_dir: Path) -> dict:
+def validate_manifest(manifest_path: Path, corpus_dir: Path,
+                      near_duplicate_threshold: float | None = None,
+                      minhash_hashes: int = DEFAULT_MINHASH_HASHES) -> dict:
     """
-    Validate a frozen MANIFEST.json against its corpus directory: recompute the
-    split-file hashes and corpus_hash, compare against the manifest, and report
-    the source/text overlap totals and max_source_row_share vs the manifest's
-    gate threshold.
+    Validate a frozen MANIFEST.json against its corpus directory.
+
+    Recomputes split hashes and ``corpus_hash``, reports source/text overlap
+    and ``max_source_row_share`` versus the manifest gate, and recomputes the
+    cross-partition near-duplicate audit. Validation fails when
+    ``max_cross_split_jaccard`` exceeds the threshold (CLI argument, else the
+    manifest's recorded threshold, else ``0.80``).
     """
     manifest = json.loads(open(manifest_path, encoding="utf-8").read())
 
@@ -442,6 +553,31 @@ def validate_manifest(manifest_path: Path, corpus_dir: Path) -> dict:
         threshold is None or actual_max_share <= threshold
     )
 
+    if near_duplicate_threshold is None:
+        near_duplicate_threshold = float(
+            manifest.get("near_duplicate_threshold",
+                         DEFAULT_NEAR_DUPLICATE_THRESHOLD)
+        )
+    split_rows = {}
+    for name in _SPLIT_NAMES:
+        path = corpus_dir / f"{name}.jsonl"
+        if path.exists():
+            split_rows[name] = [
+                json.loads(line)
+                for line in open(path, encoding="utf-8")
+                if line.strip()
+            ]
+    near_duplicate_audit = cross_split_duplicate_report(
+        split_rows,
+        threshold=near_duplicate_threshold,
+        n_hashes=minhash_hashes,
+    )
+    near_duplicate_ok = (
+        near_duplicate_audit["max_cross_split_jaccard"]
+        <= near_duplicate_threshold
+    )
+
+    hashes_ok = all(c["status"] == "ok" for c in checks.values())
     return {
         "manifest": str(manifest_path),
         "corpus_dir": str(corpus_dir),
@@ -451,13 +587,21 @@ def validate_manifest(manifest_path: Path, corpus_dir: Path) -> dict:
             "ok": corpus_hash_ok,
         },
         "split_hashes": checks,
-        "all_split_hashes_ok": all(c["status"] == "ok" for c in checks.values()),
+        "all_split_hashes_ok": hashes_ok,
         "source_overlap_total": sum(int(v) for v in source_overlap.values()),
         "text_overlap_total": sum(int(v) for v in text_overlap.values()),
         "max_source_row_share": actual_max_share,
         "max_source_share_gate_threshold": threshold,
         "gate_passed": gate_passed,
-        "valid": corpus_hash_ok and all(c["status"] == "ok" for c in checks.values()),
+        "near_duplicate_threshold": float(near_duplicate_threshold),
+        "max_cross_split_jaccard": near_duplicate_audit[
+            "max_cross_split_jaccard"
+        ],
+        "near_duplicate_pairs": near_duplicate_audit["pairs"],
+        "near_duplicate_ok": bool(near_duplicate_ok),
+        "valid": bool(
+            corpus_hash_ok and hashes_ok and near_duplicate_ok
+        ),
     }
 
 
@@ -496,10 +640,12 @@ def freeze(
     max_source_share: float | None = None,
     revision: int | None = None,
     scope: str | None = None,
+    near_duplicate_threshold: float = DEFAULT_NEAR_DUPLICATE_THRESHOLD,
+    minhash_hashes: int = DEFAULT_MINHASH_HASHES,
 ) -> dict:
     """
-    Run the full freeze: split (source_disjoint_capped_v1) -> write splits ->
-    build manifest -> optional max-source-share gate. Returns a summary dict.
+    Run the full freeze: hash-capped source-disjoint split -> near-duplicate
+    merge -> write splits -> manifest -> optional gates. Returns a summary.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     rows = _load_input_rows(corpus_dir)
@@ -507,6 +653,8 @@ def freeze(
     train, val, hard_dev, excluded, meta = split_source_disjoint_capped(
         rows, seed=seed, train_pct=train_pct, val_pct=val_pct,
         max_rows_per_source=max_rows_per_source,
+        near_duplicate_threshold=near_duplicate_threshold,
+        minhash_hashes=minhash_hashes,
     )
 
     _write_jsonl(output_dir / "train.jsonl", train)
@@ -522,6 +670,8 @@ def freeze(
         revision=revision,
         max_source_share_threshold=max_source_share,
         scope=scope,
+        near_duplicate_threshold=near_duplicate_threshold,
+        minhash_hashes=minhash_hashes,
     )
     manifest_path = output_dir / "MANIFEST.json"
     with open(manifest_path, "w", encoding="utf-8") as f:
@@ -537,12 +687,25 @@ def freeze(
                 f"(expected <= {max_source_share}). Corpus not frozen."
             )
 
+    near_duplicate_ok = (
+        manifest["max_cross_split_jaccard"] <= near_duplicate_threshold
+    )
+    if not near_duplicate_ok:
+        raise ValueError(
+            "near-duplicate gate FAILED: max_cross_split_jaccard="
+            f"{manifest['max_cross_split_jaccard']} "
+            f"(expected <= {near_duplicate_threshold}). Corpus not frozen."
+        )
+
     return {
         "manifest_path": str(manifest_path),
         "corpus_hash": manifest["corpus_hash"],
         "total_rows": manifest["total_rows"],
         "splits": {k: v["rows"] for k, v in manifest["splits"].items()},
         "excluded_by_cap_rows": n_excluded,
+        "retained_fraction": manifest["retained_fraction"],
+        "source_entropy": manifest["source_entropy"],
+        "max_cross_split_jaccard": manifest["max_cross_split_jaccard"],
         "max_source_row_share": manifest["max_source_row_share"],
         "gate": gate,
     }
@@ -551,7 +714,8 @@ def freeze(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="quantum-corpus-freeze",
-        description="Reproducible corpus freeze: source-disjoint capped split + manifest + optional gate.",
+        description="Reproducible corpus freeze: hash-capped source-disjoint split, "
+                    "near-duplicate merge, manifest and optional gates.",
     )
     parser.add_argument("--corpus-dir", required=True,
                         help="Directory containing deduped.jsonl (or a single jsonl) to split")
@@ -566,6 +730,12 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"Enforce the max-source-share gate with this threshold "
                              f"(default {DEFAULT_MAX_SOURCE_SHARE} when set). Omit to skip the gate "
                              f"(smoke/synthetic corpora).")
+    parser.add_argument("--near-dup-threshold", type=float,
+                        default=DEFAULT_NEAR_DUPLICATE_THRESHOLD,
+                        help="Exact shingle-Jaccard threshold for merging sources and "
+                             f"for the cross-split audit (default {DEFAULT_NEAR_DUPLICATE_THRESHOLD}).")
+    parser.add_argument("--minhash-hashes", type=int, default=DEFAULT_MINHASH_HASHES,
+                        help=f"MinHash signature size (default {DEFAULT_MINHASH_HASHES}).")
     parser.add_argument("--revision", type=int, default=None,
                         help="Corpus revision number written into MANIFEST.json")
     parser.add_argument("--scope", default=None,
@@ -579,6 +749,8 @@ def main(argv: list[str] | None = None) -> int:
             max_rows_per_source=args.max_rows_per_source,
             max_source_share=args.max_source_share,
             revision=args.revision, scope=args.scope,
+            near_duplicate_threshold=args.near_dup_threshold,
+            minhash_hashes=args.minhash_hashes,
         )
     except (ValueError, FileNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -596,10 +768,18 @@ def validate_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", required=True, help="Path to MANIFEST.json")
     parser.add_argument("--corpus-dir", required=True,
                         help="Directory containing the split JSONL files")
+    parser.add_argument("--near-dup-threshold", type=float, default=None,
+                        help="Override the cross-split near-duplicate threshold "
+                             f"(default: manifest value or {DEFAULT_NEAR_DUPLICATE_THRESHOLD}).")
+    parser.add_argument("--minhash-hashes", type=int, default=DEFAULT_MINHASH_HASHES)
     args = parser.parse_args(argv)
 
     try:
-        result = validate_manifest(Path(args.manifest), Path(args.corpus_dir))
+        result = validate_manifest(
+            Path(args.manifest), Path(args.corpus_dir),
+            near_duplicate_threshold=args.near_dup_threshold,
+            minhash_hashes=args.minhash_hashes,
+        )
     except (ValueError, FileNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
